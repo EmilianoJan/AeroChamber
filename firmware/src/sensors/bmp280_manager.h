@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "config.h"
+#include "sensors/sample_history.h"
 
 namespace aerochamber {
 
@@ -25,10 +26,12 @@ struct SensorRecord {
 
 class Bmp280Manager {
  public:
-  static constexpr size_t kHistoryCapacity = 100;
+  static constexpr size_t kHistoryCapacity = 500;
+  static constexpr size_t kPageCapacity = 50;
+  using Page = HistoryPage<SensorRecord, kPageCapacity>;
 
   void begin();
-  size_t snapshotHistory(std::array<SensorRecord, kHistoryCapacity>& destination) const;
+  Page historyPage(bool hasCursor, uint32_t cursor) const;
 
  private:
   static void acquisitionTask(void* parameter);
@@ -36,9 +39,7 @@ class Bmp280Manager {
 
   std::vector<Adafruit_BMP280> sensors_;
   std::vector<bool> sensorInitialized_;
-  std::array<SensorRecord, kHistoryCapacity> history_;
-  size_t nextHistoryIndex_ = 0;
-  size_t historyCount_ = 0;
+  SampleHistory<SensorRecord, kHistoryCapacity, kPageCapacity> history_;
   uint32_t nextSampleNumber_ = 1;
   mutable portMUX_TYPE historyMux_ = portMUX_INITIALIZER_UNLOCKED;
 };

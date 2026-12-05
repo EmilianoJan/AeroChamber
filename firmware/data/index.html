@@ -81,6 +81,8 @@
         <h1>AeroChamber</h1>
         <div id="sensor-list" class="sensor-list"></div>
         <div id="status" class="status" role="status" aria-live="polite">Conectando con los sensores...</div>
+        <div id="data-warning" class="status" role="status" aria-live="polite"></div>
+        <div id="diagnostics" class="status"></div>
       </section>
 
       <section class="card">
@@ -143,6 +145,8 @@
         const CALIBRATION_KEY = 'aerochamber-calibration-v1';
         const LIVE_PLOT_WINDOW_MS = 20_000;
         const MAX_LIVE_PLOT_POINTS = 2_000;
+        const MAX_RUN_PLOT_POINTS = 2_000;
+        const REQUEST_TIMEOUT_MS = 4_000;
         const colors = ['#60a5fa', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#fb7185', '#22d3ee', '#c084fc'];
         const state = {
           pressure: [],
@@ -151,11 +155,18 @@
           currentRun: null,
           zeroOffsetPa: null,
           additionalOffsetPa: 0,
+          session: null,
           lastSampleNumber: null,
           lastDeviceTimestampMs: null,
+          timestampWrapMs: 0,
           clockOffsetMs: null,
           lastValues: null,
-          requestInProgress: false
+          lostSamples: 0,
+          restarted: false,
+          pendingGap: false,
+          pendingDifferenceGap: false,
+          retryDelayMs: 1000,
+          dataReady: false
         };
         const $ = (id) => document.getElementById(id);
         const canvases = {
@@ -204,8 +215,13 @@
         }
 
         function toDate(sampleMs) {
-          if (state.clockOffsetMs === null) state.clockOffsetMs = Date.now() - sampleMs;
-          return new Date(sampleMs + state.clockOffsetMs);
+          if (state.lastDeviceTimestampMs !== null &&
+              sampleMs < state.lastDeviceTimestampMs &&
+              state.lastDeviceTimestampMs - sampleMs > 0x80000000) {
+            state.timestampWrapMs += 0x100000000;
+          }
+          state.lastDeviceTimestampMs = sampleMs;
+          return new Date(sampleMs + state.timestampWrapMs + state.clockOffsetMs);
         }
 
         function renderSensors(sensors) {
@@ -229,31 +245,36 @@
         }
 
         function correctedDifference(rawDifference) {
+          if (!Number.isFinite(rawDifference)) return null;
           return rawDifference - (state.zeroOffsetPa ?? 0) + state.additionalOffsetPa;
         }
 
         function recordSample(sample) {
-          const sampleNumber = Number(sample.sampleNumber);
-          const timestampMs = Number(sample.timestampMs);
-          if (!Number.isInteger(sampleNumber) || sampleNumber < 0 || sampleNumber > 0xffffffff ||
-              !Number.isFinite(timestampMs)) return;
+          const sampleNumber = sample.sampleNumber;
+          const timestampMs = sample.timestampMs;
           if (state.lastSampleNumber !== null) {
             const distance = (sampleNumber - state.lastSampleNumber) >>> 0;
-            if (distance === 0 || distance >= 0x80000000) return;
+            if (distance === 0 || distance >= 0x80000000) throw new Error('Secuencia de muestras inválida');
+            if (distance > 1) {
+              state.lostSamples += distance - 1;
+              state.pendingGap = true;
+              state.pendingDifferenceGap = true;
+              if (state.currentRun) state.currentRun.incomplete = true;
+            }
           }
 
           const valid1 = sample.valid1 === true;
           const valid2 = sample.valid2 === true;
-          const p1 = valid1 ? Number(sample.pressure1Pa) : null;
-          const p2 = valid2 ? Number(sample.pressure2Pa) : null;
-          const temperature1C = valid1 ? Number(sample.temperature1C) : null;
-          const temperature2C = valid2 ? Number(sample.temperature2C) : null;
+          const p1 = valid1 ? sample.pressure1Pa : null;
+          const p2 = valid2 ? sample.pressure2Pa : null;
+          const temperature1C = valid1 ? sample.temperature1C : null;
+          const temperature2C = valid2 ? sample.temperature2C : null;
           state.lastSampleNumber = sampleNumber;
           state.lastValues = null;
           const timestamp = toDate(timestampMs).toISOString();
           const hasP1 = Number.isFinite(p1);
           const hasP2 = Number.isFinite(p2);
-          if (!hasP1 && !hasP2) return;
+          const rawDifferencePa = hasP1 && hasP2 ? p1 - p2 : null;
 
           const pressurePoint = {
             sampleNumber,
@@ -261,43 +282,47 @@
             sensor1Pa: hasP1 ? p1 : null,
             temperature1C: Number.isFinite(temperature1C) ? temperature1C : null,
             sensor2Pa: hasP2 ? p2 : null,
-            temperature2C: Number.isFinite(temperature2C) ? temperature2C : null
+            temperature2C: Number.isFinite(temperature2C) ? temperature2C : null,
+            valid1,
+            valid2,
+            rawDifferencePa,
+            gapBefore: state.pendingGap
           };
+          state.pendingGap = false;
           state.pressure.push(pressurePoint);
-          if (!hasP1 || !hasP2) return;
+          if (!hasP1 || !hasP2) {
+            state.difference.push({ timestamp, rawDifferencePa: null, gapBefore: true });
+            state.pendingDifferenceGap = true;
+            return;
+          }
 
-          const rawDifferencePa = p1 - p2;
           const point = {
             ...pressurePoint,
             rawDifferencePa,
             correctedDifferencePa: correctedDifference(rawDifferencePa)
           };
           state.lastValues = point;
-          state.difference.push({ timestamp, rawDifferencePa });
+          state.difference.push({ timestamp, rawDifferencePa, gapBefore: state.pendingDifferenceGap });
 
-          if (state.currentRun) {
-            const elapsedSeconds = Math.max(0, (Date.parse(timestamp) - state.currentRun.startedAtMs) / 1000);
-            state.currentRun.points.push({ elapsedSeconds, correctedDifferencePa: point.correctedDifferencePa, timestamp });
+          if (state.currentRun && Date.parse(timestamp) >= state.currentRun.startedAtMs &&
+              (state.currentRun.endedAtMs === undefined || Date.parse(timestamp) <= state.currentRun.endedAtMs)) {
+            const elapsedSeconds = (Date.parse(timestamp) - state.currentRun.startedAtMs) / 1000;
+            state.currentRun.points.push({
+              sampleNumber, elapsedSeconds, correctedDifferencePa: point.correctedDifferencePa, timestamp,
+              gapBefore: state.pendingDifferenceGap
+            });
           }
+          state.pendingDifferenceGap = false;
         }
 
-        function recordSamples(samples) {
+        function recordSamples(samples, uptimeMs) {
           if (!samples.length) return null;
-          const newestTimestampMs = Number(samples[samples.length - 1].timestampMs);
-          if (Number.isFinite(newestTimestampMs) &&
-              state.lastDeviceTimestampMs !== null &&
-              newestTimestampMs < state.lastDeviceTimestampMs) {
-            state.lastSampleNumber = null;
-            state.clockOffsetMs = null;
-          }
-          if (state.clockOffsetMs === null && Number.isFinite(newestTimestampMs)) {
-            state.clockOffsetMs = Date.now() - newestTimestampMs;
+          if (state.clockOffsetMs === null) {
+            const firstTimestamp = samples[0].timestampMs;
+            state.clockOffsetMs = Date.now() - ((uptimeMs - firstTimestamp) >>> 0) - firstTimestamp;
           }
 
           samples.forEach(recordSample);
-          if (Number.isFinite(newestTimestampMs)) {
-            state.lastDeviceTimestampMs = newestTimestampMs;
-          }
           return samples[samples.length - 1];
         }
 
@@ -343,7 +368,7 @@
           context.fillStyle = '#0b1220';
           context.fillRect(0, 0, w, h);
 
-          const points = series.flatMap((line) => line.points);
+          const points = series.flatMap((line) => line.points).filter((point) => Number.isFinite(point.y));
           context.font = '11px system-ui, sans-serif';
           context.lineWidth = 1;
           if (!points.length) {
@@ -353,8 +378,6 @@
             return;
           }
 
-          const xs = points.map((point) => point.x);
-          const ys = points.map((point) => point.y);
           let minX = Infinity;
           let maxX = -Infinity;
           let minY = Infinity;
@@ -407,16 +430,23 @@
           series.forEach((line) => {
             if (!line.points.length) return;
             context.beginPath();
-            line.points.forEach((point, index) => {
+            let drawing = false;
+            line.points.forEach((point) => {
+              if (!Number.isFinite(point.y)) {
+                drawing = false;
+                return;
+              }
               const x = xAt(point.x);
               const y = yAt(point.y);
-              if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+              if (!drawing || point.gapBefore) context.moveTo(x, y); else context.lineTo(x, y);
+              drawing = true;
             });
             context.strokeStyle = line.color;
             context.globalAlpha = line.alpha ?? 1;
             context.lineWidth = 2;
             context.stroke();
             line.points.forEach((point) => {
+              if (!Number.isFinite(point.y)) return;
               context.beginPath();
               context.arc(xAt(point.x), yAt(point.y), 2.5, 0, 2 * Math.PI);
               context.fillStyle = line.color;
@@ -424,6 +454,20 @@
             });
             context.globalAlpha = 1;
           });
+        }
+
+        function runPlotPoints(run) {
+          const stride = Math.max(1, Math.ceil(run.points.length / MAX_RUN_PLOT_POINTS));
+          const points = [];
+          let gapBefore = false;
+          run.points.forEach((point, index) => {
+            gapBefore = gapBefore || !!point.gapBefore;
+            if (index % stride === 0 || index === run.points.length - 1) {
+              points.push({ x: point.elapsedSeconds, y: point.correctedDifferencePa, gapBefore });
+              gapBefore = false;
+            }
+          });
+          return points;
         }
 
         function renderCharts() {
@@ -439,8 +483,8 @@
             .filter((point) => Date.parse(point.timestamp) >= windowStartMs);
 
           drawChart(canvases.pressure, [
-            { color: colors[0], points: recentPressure.filter((point) => Number.isFinite(point.sensor1Pa)).map((point) => ({ x: Date.parse(point.timestamp), y: point.sensor1Pa })) },
-            { color: colors[1], points: recentPressure.filter((point) => Number.isFinite(point.sensor2Pa)).map((point) => ({ x: Date.parse(point.timestamp), y: point.sensor2Pa })) }
+            { color: colors[0], points: recentPressure.map((point) => ({ x: Date.parse(point.timestamp), y: point.sensor1Pa, gapBefore: point.gapBefore })) },
+            { color: colors[1], points: recentPressure.map((point) => ({ x: Date.parse(point.timestamp), y: point.sensor2Pa, gapBefore: point.gapBefore })) }
           ], {
             formatX: (value) => new Date(value).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }),
             xLabel: 'Fecha y hora',
@@ -448,7 +492,7 @@
           });
           drawChart(canvases.difference, [{
             color: colors[2],
-            points: recentDifference.map((point) => ({ x: Date.parse(point.timestamp), y: correctedDifference(point.rawDifferencePa) }))
+            points: recentDifference.map((point) => ({ x: Date.parse(point.timestamp), y: correctedDifference(point.rawDifferencePa), gapBefore: point.gapBefore }))
           }], {
             formatX: (value) => new Date(value).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }),
             xLabel: 'Fecha y hora',
@@ -457,12 +501,12 @@
           const runSeries = state.runs.map((run, index) => ({
             color: colors[index % colors.length],
             alpha: .42,
-            points: run.points.map((point) => ({ x: point.elapsedSeconds, y: point.correctedDifferencePa }))
+            points: runPlotPoints(run)
           }));
           if (state.currentRun) {
             runSeries.push({
               color: colors[state.runs.length % colors.length],
-              points: state.currentRun.points.map((point) => ({ x: point.elapsedSeconds, y: point.correctedDifferencePa }))
+              points: runPlotPoints(state.currentRun)
             });
           }
           drawChart(canvases.lapses, runSeries, {
@@ -495,7 +539,7 @@
             row.className = 'run-item';
             const label = document.createElement('span');
             const date = new Date(run.startedAtMs).toLocaleString();
-            label.textContent = `${run.name} · ${date} · ${run.points.length} puntos`;
+            label.textContent = `${run.name} · ${date} · ${run.points.length} puntos${run.incomplete ? ' · incompleto' : ''}`;
             const remove = document.createElement('button');
             remove.type = 'button';
             remove.className = 'secondary';
@@ -515,13 +559,19 @@
             localStorage.setItem(STORAGE_KEY, JSON.stringify(state.runs));
             renderRuns();
             renderCharts();
+            return true;
           } catch (error) {
             setStatus('No se pudieron guardar los lapses: almacenamiento local lleno o no disponible.', true);
+            return false;
           }
         }
 
         function toggleLapse() {
           if (!state.currentRun) {
+            if (!state.dataReady) {
+              setStatus('Espera a que la conexión esté actualizada para iniciar un lapse.', true, 'lapse-status');
+              return;
+            }
             state.currentRun = {
               name: `Lapse ${state.runs.length + 1}`,
               startedAtMs: Date.now(),
@@ -532,15 +582,29 @@
             renderCharts();
             return;
           }
+          if (state.currentRun.endedAtMs === undefined) {
+            state.currentRun.endedAtMs = Date.now();
+            $('lapse-btn').textContent = 'Guardar incompleto ahora';
+            setStatus('Recuperando las muestras hasta el final del lapse. Puedes guardar incompleto si no vuelven los datos.', false, 'lapse-status');
+            return;
+          }
+          finishLapse(true);
+        }
+
+        function finishLapse(incomplete) {
           if (state.currentRun.points.length === 0) {
             setStatus('El lapse no contiene muestras y no se guardó.', true, 'lapse-status');
             return;
           }
+          if (incomplete) state.currentRun.incomplete = true;
+          incomplete = !!state.currentRun.incomplete;
           state.runs.push(state.currentRun);
           state.currentRun = null;
           $('lapse-btn').textContent = 'Iniciar lapse';
-          setStatus('Lapse guardado en este dispositivo.', false, 'lapse-status');
-          persistRuns();
+          const saved = persistRuns();
+          setStatus(saved
+            ? (incomplete ? 'Lapse incompleto guardado en este dispositivo.' : 'Lapse guardado en este dispositivo.')
+            : 'No se pudo guardar el lapse; solo está en memoria y se perderá al recargar.', !saved || incomplete, 'lapse-status');
         }
 
         function resetCurrentLapse() {
@@ -551,7 +615,7 @@
         }
 
         function exportCsv() {
-          const rows = [['numero_muestra', 'fecha_hora', 'sensor1_Pa', 'sensor1_C', 'sensor2_Pa', 'sensor2_C', 'diferencia_bruta_Pa', 'diferencia_corregida_Pa']];
+          const rows = [['numero_muestra', 'fecha_hora', 'sensor1_Pa', 'sensor1_C', 'sensor2_Pa', 'sensor2_C', 'diferencia_bruta_Pa', 'diferencia_corregida_Pa', 'valido1', 'valido2', 'interrupcion_antes']];
           state.pressure.forEach((point) => rows.push([
             point.sampleNumber,
             point.timestamp,
@@ -560,19 +624,25 @@
             point.sensor2Pa,
             point.temperature2C,
             point.rawDifferencePa,
-            correctedDifference(point.rawDifferencePa)
+            correctedDifference(point.rawDifferencePa),
+            point.valid1,
+            point.valid2,
+            point.gapBefore
           ]));
           downloadCsv('aerochamber-presiones.csv', rows);
         }
 
         function exportLapsesCsv() {
-          const rows = [['lapse', 'fecha_hora', 'tiempo_desde_inicio_s', 'diferencia_corregida_Pa']];
+          const rows = [['lapse', 'fecha_hora', 'tiempo_desde_inicio_s', 'diferencia_corregida_Pa', 'numero_muestra', 'interrupcion_antes', 'lapse_incompleto']];
           const runs = state.currentRun ? [...state.runs, state.currentRun] : state.runs;
           runs.forEach((run) => run.points.forEach((point) => rows.push([
             run.name,
             point.timestamp,
             point.elapsedSeconds,
-            point.correctedDifferencePa
+            point.correctedDifferencePa,
+            point.sampleNumber,
+            point.gapBefore,
+            !!run.incomplete
           ])));
           downloadCsv('aerochamber-lapses.csv', rows);
         }
@@ -607,29 +677,126 @@
           }
         }
 
+        function validateResponse(data) {
+          const uint32 = (value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+          if (!data || typeof data.session !== 'string' || !/^[0-9a-f]{16}$/.test(data.session) ||
+              typeof data.sessionChanged !== 'boolean' || !uint32(data.uptimeMs) ||
+              !uint32(data.lost) || typeof data.hasMore !== 'boolean' ||
+              !Array.isArray(data.samples) || data.samples.length > 50 ||
+              (data.hasMore && data.samples.length === 0)) {
+            throw new Error('Respuesta del ESP32 inválida');
+          }
+          const changed = state.session !== null && data.session !== state.session;
+          if (state.lastSampleNumber !== null && data.sessionChanged !== changed) {
+            throw new Error('Identificador de sesión inconsistente');
+          }
+          let previous = changed ? null : state.lastSampleNumber;
+          data.samples.forEach((sample, index) => {
+            if (!sample || !uint32(sample.sampleNumber) || !uint32(sample.timestampMs) ||
+                typeof sample.valid1 !== 'boolean' || typeof sample.valid2 !== 'boolean' ||
+                (sample.valid1 && (!Number.isFinite(sample.pressure1Pa) || !Number.isFinite(sample.temperature1C))) ||
+                (sample.valid2 && (!Number.isFinite(sample.pressure2Pa) || !Number.isFinite(sample.temperature2C)))) {
+              throw new Error('Medición inválida en la respuesta');
+            }
+            if (previous !== null) {
+              const distance = (sample.sampleNumber - previous) >>> 0;
+              if (distance === 0 || distance >= 0x80000000 ||
+                  (index === 0 ? distance - 1 !== data.lost : distance !== 1)) {
+                throw new Error('Secuencia de muestras inconsistente');
+              }
+            }
+            previous = sample.sampleNumber;
+          });
+          if (data.lost && (!data.samples.length || changed || state.lastSampleNumber === null)) {
+            throw new Error('Información de pérdida inconsistente');
+          }
+          return changed;
+        }
+
+        function updateWarning() {
+          const warnings = [];
+          if (state.lostSamples) warnings.push(`Se perdieron ${state.lostSamples} muestras por desbordamiento del búfer.`);
+          if (state.restarted) warnings.push('El ESP32 se reinició: se desconoce cuántas muestras se perdieron.');
+          setStatus(warnings.join(' '), warnings.length > 0, 'data-warning');
+        }
+
         async function loadSensors() {
-          if (state.requestInProgress) return;
-          state.requestInProgress = true;
+          let nextDelay = 1000;
+          const controller = new AbortController();
+          const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
           try {
-            const response = await fetch('/api/sensors', { cache: 'no-store' });
+            const params = new URLSearchParams();
+            if (state.lastSampleNumber !== null) {
+              params.set('session', state.session);
+              params.set('after', String(state.lastSampleNumber));
+            }
+            const query = params.toString();
+            const response = await fetch(`/api/sensors${query ? `?${query}` : ''}`, {
+              cache: 'no-store', signal: controller.signal
+            });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
-            const samples = Array.isArray(data.samples) ? data.samples : [];
-            const latestSample = recordSamples(samples);
-            renderLatestSensors(latestSample);
+            const changed = validateResponse(data);
+            if (changed) {
+              state.restarted = true;
+              if (state.currentRun) state.currentRun.incomplete = true;
+              state.lastSampleNumber = null;
+              state.lastDeviceTimestampMs = null;
+              state.timestampWrapMs = 0;
+              state.clockOffsetMs = null;
+              state.pendingGap = true;
+              state.pendingDifferenceGap = true;
+              state.lastValues = null;
+            }
+            state.session = data.session;
+            const latestSample = recordSamples(data.samples, data.uptimeMs);
+            if (latestSample) {
+              renderLatestSensors(latestSample);
+            } else if (changed) {
+              renderLatestSensors(null);
+            }
             $('corrected-value').textContent = state.lastValues
               ? `${state.lastValues.correctedDifferencePa.toFixed(2)} Pa`
               : '-- Pa';
-            setStatus('Lecturas actualizadas.');
-            renderCharts();
-            if (state.currentRun) {
+            if (data.hasMore) {
+              state.dataReady = false;
+              setStatus('Conectado: recuperando muestras pendientes.');
+              nextDelay = 0;
+            } else if (state.lastDeviceTimestampMs === null ||
+                       ((data.uptimeMs - state.lastDeviceTimestampMs) >>> 0) > 3000) {
+              state.dataReady = false;
+              state.lastValues = null;
+              $('corrected-value').textContent = '-- Pa';
+              setStatus('Conectado al ESP32, pero no llegan muestras nuevas.', true);
+            } else {
+              state.dataReady = true;
+              setStatus('Conectado: lecturas actualizadas.');
+            }
+            updateWarning();
+            if (Number.isFinite(data.freeHeap) && Number.isFinite(data.minFreeHeap) &&
+                Number.isFinite(data.clients) && Number.isFinite(data.overwritten)) {
+              $('diagnostics').textContent = `Memoria libre: ${data.freeHeap} B (mín. ${data.minFreeHeap} B) · Clientes: ${data.clients} · Muestras sobrescritas en ESP32: ${data.overwritten}`;
+            }
+            if (!data.hasMore) renderCharts();
+            if (state.currentRun && state.currentRun.endedAtMs !== undefined &&
+                !data.hasMore && latestSample &&
+                Date.parse(state.pressure[state.pressure.length - 1].timestamp) >= state.currentRun.endedAtMs) {
+              finishLapse(false);
+            } else if (state.currentRun && state.currentRun.endedAtMs === undefined) {
               const count = state.currentRun.points.length;
               setStatus(`Lapse en curso: ${count} muestras.`, false, 'lapse-status');
             }
+            state.retryDelayMs = 1000;
           } catch (error) {
-            setStatus(`Error de conexión: ${error.message}`, true);
+            state.dataReady = false;
+            state.lastValues = null;
+            $('corrected-value').textContent = '-- Pa';
+            setStatus(`Reconectando: ${error.name === 'AbortError' ? 'tiempo de espera agotado' : error.message}.`, true);
+            nextDelay = state.retryDelayMs;
+            state.retryDelayMs = Math.min(state.retryDelayMs * 2, 2000);
           } finally {
-            state.requestInProgress = false;
+            window.clearTimeout(timeout);
+            window.setTimeout(loadSensors, nextDelay);
           }
         }
 
@@ -646,8 +813,8 @@
           renderCharts();
         });
         $('zero-btn').addEventListener('click', () => {
-          if (!state.lastValues) {
-            setStatus('Se necesitan lecturas válidas de ambos sensores para establecer el cero.', true, 'zero-status');
+          if (!state.dataReady || !state.lastValues) {
+            setStatus('Se necesitan lecturas actualizadas y válidas de ambos sensores para establecer el cero.', true, 'zero-status');
             return;
           }
           state.zeroOffsetPa = state.lastValues.rawDifferencePa;
@@ -675,7 +842,6 @@
         renderLegends();
         renderCharts();
         loadSensors();
-        window.setInterval(loadSensors, 1000);
         window.addEventListener('resize', renderCharts);
       })();
     </script>

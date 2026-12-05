@@ -33,6 +33,10 @@ void Bmp280Manager::begin() {
   if (taskCreated != pdPASS) {
     Serial.println("BMP280 acquisition task creation failed.");
   }
+  Serial.printf("History: %u records, %u bytes per record, %u bytes total.\n",
+                static_cast<unsigned>(kHistoryCapacity),
+                static_cast<unsigned>(sizeof(SensorRecord)),
+                static_cast<unsigned>(sizeof(history_)));
 }
 
 void Bmp280Manager::acquisitionTask(void* parameter) {
@@ -73,25 +77,15 @@ void Bmp280Manager::acquireSample() {
   }
 
   portENTER_CRITICAL(&historyMux_);
-  history_[nextHistoryIndex_] = record;
-  nextHistoryIndex_ = (nextHistoryIndex_ + 1) % history_.size();
-  if (historyCount_ < history_.size()) {
-    ++historyCount_;
-  }
+  history_.append(record);
   portEXIT_CRITICAL(&historyMux_);
 }
 
-size_t Bmp280Manager::snapshotHistory(
-    std::array<SensorRecord, kHistoryCapacity>& destination) const {
+Bmp280Manager::Page Bmp280Manager::historyPage(bool hasCursor, uint32_t cursor) const {
   portENTER_CRITICAL(&historyMux_);
-  const size_t count = historyCount_;
-  const size_t firstIndex =
-      (nextHistoryIndex_ + history_.size() - historyCount_) % history_.size();
-  for (size_t i = 0; i < count; ++i) {
-    destination[i] = history_[(firstIndex + i) % history_.size()];
-  }
+  Page result = history_.page(hasCursor, cursor);
   portEXIT_CRITICAL(&historyMux_);
-  return count;
+  return result;
 }
 
 }  // namespace aerochamber

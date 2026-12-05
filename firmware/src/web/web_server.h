@@ -15,6 +15,7 @@ class WebServerManager {
  private:
   WebServer server_{80};
   const Bmp280Manager* sensorManager_ = nullptr;
+  String sessionId_;
   void handleRoot();
   void handleApi();
 };
